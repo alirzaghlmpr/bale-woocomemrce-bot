@@ -43,9 +43,68 @@ class BWN_Admin {
         return array(
             'bot_token'               => sanitize_text_field( $input['bot_token'] ?? '' ),
             'chat_id'                 => sanitize_text_field( $input['chat_id']   ?? '' ),
-            'message_template'        => isset( $input['message_template'] ) ? wp_kses_post( $input['message_template'] ) : '',
-            'message_template_manual' => isset( $input['message_template_manual'] ) ? wp_kses_post( $input['message_template_manual'] ) : '',
+            'message_template'        => self::sanitize_message_template( $input['message_template'] ?? '' ),
+            'message_template_manual' => self::sanitize_message_template( $input['message_template_manual'] ?? '' ),
+            'retry_count'             => self::sanitize_int_range( $input['retry_count'] ?? 3, 0, 20, 3 ),
+            'retry_delay'             => self::sanitize_int_range( $input['retry_delay'] ?? 1, 1, 1440, 1 ),
         );
+    }
+
+    /**
+     * Keep the admin's comparison operators (<, >) in {if ...} conditionals
+     * intact. wp_kses_post() treats "< ... >" as markup and strips it, which
+     * would silently break conditions like {if order_total < 5000000}.
+     * Operators inside conditional tags are swapped for safe tokens before
+     * kses runs and restored afterwards; the rest of the template (including
+     * any HTML formatting) is still sanitized as before.
+     */
+    public static function sanitize_message_template( $template ) {
+        if ( ! is_string( $template ) ) {
+            return '';
+        }
+
+        $lt  = '%%BWN_LT_OP%%';
+        $gt  = '%%BWN_GT_OP%%';
+        $amp = '%%BWN_AMP_OP%%';
+
+        $protect = function ( $condition ) use ( $lt, $gt, $amp ) {
+            // "&" first: the tokens themselves contain no ampersands.
+            return str_replace( array( '&', '<', '>' ), array( $amp, $lt, $gt ), $condition );
+        };
+
+        // Inline ternary conditionals: {if <condition> ? "true" : "false"}
+        $condition = '(?:\{[^{}]*\}|[^{}])+?';
+        $template = preg_replace_callback(
+            '/(\{if\s+)(' . $condition . ')(\s*\?\s*(?:"[^"]*"|\'[^\']*\')\s*:\s*(?:"[^"]*"|\'[^\']*\')\s*\})/s',
+            function ( $matches ) use ( $protect ) {
+                return $matches[1] . $protect( $matches[2] ) . $matches[3];
+            },
+            $template
+        );
+
+        // Block conditionals: {if <condition>}
+        $template = preg_replace_callback(
+            '/(\{if\s+)(' . $condition . ')(\})/s',
+            function ( $matches ) use ( $protect ) {
+                return $matches[1] . $protect( $matches[2] ) . $matches[3];
+            },
+            $template
+        );
+
+        $template = wp_kses_post( $template );
+
+        return str_replace( array( $lt, $gt, $amp ), array( '<', '>', '&' ), $template );
+    }
+
+    /**
+     * Clamp an integer setting to [$min, $max], falling back to $default when
+     * the field is missing, empty or not numeric.
+     */
+    private static function sanitize_int_range( $value, $min, $max, $default ) {
+        if ( ! isset( $value ) || '' === $value || ! is_numeric( $value ) ) {
+            return $default;
+        }
+        return max( $min, min( $max, (int) $value ) );
     }
 
     /**
@@ -84,8 +143,12 @@ class BWN_Admin {
             .bwn-card h2{margin-top:0;font-size:17px;color:#1f2937;border-bottom:2px solid #3b82f6;padding-bottom:12px;margin-bottom:20px}
             .bwn-field{margin-bottom:20px}
             .bwn-field label{display:block;font-weight:600;margin-bottom:8px;color:#374151;font-size:13px}
-            .bwn-field input[type=text],.bwn-field input[type=password],.bwn-field textarea{width:100%;padding:10px 14px;border:1px solid #d1d5db;border-radius:6px;font-size:14px;box-shadow:0 1px 2px 0 rgba(0,0,0,0.05);transition:border-color 0.2s}
-            .bwn-field input[type=text]:focus,.bwn-field input[type=password]:focus,.bwn-field textarea:focus{border-color:#3b82f6;outline:0;box-shadow:0 0 0 3px rgba(59,130,246,0.15)}
+            .bwn-field input[type=text],.bwn-field input[type=password],.bwn-field input[type=number],.bwn-field textarea{width:100%;padding:10px 14px;border:1px solid #d1d5db;border-radius:6px;font-size:14px;box-shadow:0 1px 2px 0 rgba(0,0,0,0.05);transition:border-color 0.2s}
+            .bwn-field input[type=text]:focus,.bwn-field input[type=password]:focus,.bwn-field input[type=number]:focus,.bwn-field textarea:focus{border-color:#3b82f6;outline:0;box-shadow:0 0 0 3px rgba(59,130,246,0.15)}
+            .bwn-field .bwn-number{width:180px;max-width:100%}
+            .bwn-cond-example{display:block;direction:ltr;text-align:left;background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;padding:8px 12px;margin:8px 0;font-family:Consolas, Monaco, monospace;font-size:12px;color:#1f2937;cursor:pointer;word-break:break-word;transition:background 0.2s}
+            .bwn-cond-example:hover{background:#f3f4f6}
+            .bwn-cond-example.copied{background:#dcfce7;color:#15803d;border-color:#bbf7d0}
             .bwn-field textarea{font-family:Consolas, Monaco, monospace;direction:ltr;text-align:left}
             .bwn-field .description{color:#6b7280;font-size:12px;margin-top:6px;line-height:1.5}
             .bwn-test-btn{background:#3b82f6;color:#fff;border:none;padding:10px 20px;border-radius:6px;cursor:pointer;font-size:13px;font-weight:500;transition:background 0.2s}
@@ -205,6 +268,15 @@ class BWN_Admin {
         $meta_vars    = BWN_Notifier::get_order_meta_variables( $last_order );
         $log          = BWN_Notifier::get_log();
 
+        $conditional_examples = array(
+            array( 'label' => 'شکل بلوکی (با else):', 'code' => '{if order_total > 5000000}🎉 خرید بالای ۵ میلیون{else}خرید عادی{/if}' ),
+            array( 'label' => 'شکل تک‌خطی (ternary):', 'code' => '{if order_total > 5000000 ? "🎉 خرید بالای ۵ میلیون" : "خرید عادی"}' ),
+            array( 'label' => 'نمایش فقط وقتی شرط درست است:', 'code' => '{if order_total < 1000000}📦 ارسال عادی{/if}' ),
+            array( 'label' => 'شرط روی درگاه پرداخت:', 'code' => '{if payment_method == "cod"}💵 پرداخت در محل{/if}' ),
+            array( 'label' => 'ترکیب چند شرط:', 'code' => '{if billing_state == "البرز" && order_total >= 5000000}🚚 ارسال ویژه البرز{/if}' ),
+            array( 'label' => 'شرط روی متای سفارش:', 'code' => '{if meta:my_custom_field != ""}مقدار سفارشی: {meta:my_custom_field}{/if}' ),
+        );
+
         $payment_placeholders     = array();
         $attribution_placeholders = array();
         $order_placeholders       = array();
@@ -266,8 +338,53 @@ class BWN_Admin {
                                     از {receipt_url} برای لینک رسید و {is_manual_order} برای بله/خیر بودن سفارش دستی استفاده کنید. در صورتی که این فیلد خالی بماند، از قالب پیش‌فرض استفاده خواهد شد.
                                 </div>
                             </div>
+                            <div class="bwn-field">
+                                <label>🔁 ارسال مجدد خودکار در صورت خطا (Retry)</label>
+                                <div style="display:flex;gap:20px;flex-wrap:wrap;align-items:flex-start;">
+                                    <div style="flex:1;min-width:160px;">
+                                        <input type="number" class="bwn-number" min="0" max="20" step="1"
+                                               name="<?php echo BWN_OPTIONS_KEY; ?>[retry_count]"
+                                               value="<?php echo esc_attr( self::get_option( 'retry_count', 3 ) ); ?>" />
+                                        <div class="description">تعداد تلاش مجدد (پیش‌فرض ۳). مقدار ۰ = بدون تلاش مجدد.</div>
+                                    </div>
+                                    <div style="flex:1;min-width:160px;">
+                                        <input type="number" class="bwn-number" min="1" max="1440" step="1"
+                                               name="<?php echo BWN_OPTIONS_KEY; ?>[retry_delay]"
+                                               value="<?php echo esc_attr( self::get_option( 'retry_delay', 1 ) ); ?>" />
+                                        <div class="description">فاصله بین تلاش‌ها (دقیقه، پیش‌فرض ۱).</div>
+                                    </div>
+                                </div>
+                                <div class="description">
+                                    اگر ارسال ناموفق باشد (قطعی موقت شبکه، خطای سرور یا محدودیت نرخ بله)، پیام بعد از فاصلهٔ تعیین‌شده دوباره ارسال می‌شود.
+                                    مثلاً با مقدار ۳، در مجموع ۱ ارسال اولیه + حداکثر ۳ بار تلاش مجدد انجام می‌شود.
+                                    خطاهای غیرقابل‌رفع (مثل توکن نامعتبر یا شناسهٔ گروه اشتباه) تلاش مجدد نمی‌شوند.
+                                </div>
+                            </div>
                             <?php submit_button( 'ذخیره تنظیمات', 'primary', 'submit', false ); ?>
                         </form>
+                    </div>
+
+                    <div class="bwn-card">
+                        <h2>🧠 شرط‌گذاری در قالب پیام (If)</h2>
+                        <p style="font-size:13px;color:#555;line-height:1.8;margin-bottom:10px;">
+                            می‌توانید بخشی از پیام را فقط در شرایط خاص نمایش دهید (مثلاً یادداشت «خرید عمده» برای سفارش‌های بالای یک مبلغ).
+                            روی هر نمونه کلیک کنید تا کپی شود و سپس آن را در قالب پیام بالا قرار دهید.
+                        </p>
+                        <?php foreach ( $conditional_examples as $example ) : ?>
+                            <div style="font-size:12px;color:#6b7280;margin:12px 0 0;"><?php echo esc_html( $example['label'] ); ?></div>
+                            <code class="bwn-cond-example bwn-copyable" data-copy="<?php echo esc_attr( $example['code'] ); ?>" title="کلیک برای کپی"><?php echo esc_html( $example['code'] ); ?></code>
+                        <?php endforeach; ?>
+                        <div style="font-size:12px;color:#6b7280;line-height:1.9;margin-top:16px;background:#f9fafb;border:1px solid #e5e7eb;border-radius:6px;padding:12px;">
+                            <strong>راهنما:</strong>
+                            <ul style="margin:6px 0 0 18px;padding:0;list-style:disc;">
+                                <li>عملگرها: <code>&gt;</code>، <code>&lt;</code>، <code>&gt;=</code>، <code>&lt;=</code>، <code>==</code>، <code>!=</code></li>
+                                <li>ترکیب شرط‌ها: <code>&amp;&amp;</code> (و) و <code>||</code> (یا)</li>
+                                <li>مقادیر متنی را داخل کوتیشن بنویسید، مثلاً <code>"البرز"</code></li>
+                                <li>برای مبلغ‌ها نام متغیر را بدون آکولاد بنویسید: <code>order_total</code>، <code>order_subtotal</code>، <code>order_shipping</code> — مقایسه به‌صورت عددی و بدون جداکنندهٔ هزارگان انجام می‌شود.</li>
+                                <li>سایر متغیرها (<code>payment_method</code>، <code>billing_city</code>، <code>customer_note</code>، ...) و متای سفارش (<code>meta:کلید</code>) هم قابل استفاده‌اند.</li>
+                                <li>بدون عملگر، وجود مقدار بررسی می‌شود: <code>{if customer_note}...{/if}</code></li>
+                            </ul>
+                        </div>
                     </div>
 
                     <div class="bwn-card">
@@ -286,13 +403,14 @@ class BWN_Admin {
                         <?php else : ?>
                             <table class="bwn-log-table">
                                 <thead><tr>
-                                    <th>تاریخ</th><th>شماره سفارش</th><th>وضعیت</th><th>پیام خطا</th>
+                                    <th>تاریخ</th><th>شماره سفارش</th><th>تلاش</th><th>وضعیت</th><th>پیام خطا</th>
                                 </tr></thead>
                                 <tbody>
                                 <?php foreach ( array_reverse( $log ) as $entry ) : ?>
                                     <tr>
                                         <td><?php echo esc_html( $entry['time'] ); ?></td>
                                         <td>#<?php echo esc_html( $entry['order_id'] ); ?></td>
+                                        <td><?php echo esc_html( ! empty( $entry['attempt'] ) ? 'تلاش مجدد ' . (int) $entry['attempt'] : 'ارسال اولیه' ); ?></td>
                                         <td class="<?php echo $entry['success'] ? 'status-ok' : 'status-fail'; ?>">
                                             <?php echo $entry['success'] ? '✅ ارسال شد' : '❌ خطا'; ?>
                                         </td>

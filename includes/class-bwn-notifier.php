@@ -10,6 +10,8 @@ class BWN_Notifier {
      */
     public static function init() {
         add_action( 'woocommerce_order_status_processing', array( __CLASS__, 'send_order_notification' ), 10, 2 );
+        // Fired by WP-Cron / Action Scheduler when a failed send is retried.
+        add_action( 'bwn_retry_notification', array( __CLASS__, 'handle_retry_notification' ), 10, 2 );
     }
 
     /**
@@ -23,6 +25,33 @@ class BWN_Notifier {
             return;
         }
 
+        self::dispatch_notification( $order, 0 );
+    }
+
+    /**
+     * Retry handler scheduled after a failed send.
+     *
+     * @param int $order_id Order ID.
+     * @param int $attempt  Retry number (1 = first retry after the initial attempt).
+     */
+    public static function handle_retry_notification( $order_id, $attempt = 1 ) {
+        $order = wc_get_order( $order_id );
+        if ( ! $order ) {
+            return;
+        }
+
+        self::dispatch_notification( $order, max( 1, (int) $attempt ) );
+    }
+
+    /**
+     * Build and send the notification, log the outcome and schedule a retry
+     * when the attempt failed and retries are still available.
+     *
+     * @param WC_Order $order
+     * @param int      $attempt 0 for the initial send, 1+ for retries.
+     */
+    private static function dispatch_notification( WC_Order $order, $attempt = 0 ) {
+        $order_id  = $order->get_id();
         $message   = self::build_message( $order );
         $photo_url = self::get_receipt_photo_url( $order );
 
@@ -39,7 +68,57 @@ class BWN_Notifier {
             $result = self::send_to_bale( $message );
         }
 
-        self::log_entry( $order_id, $result['success'], $result['error'] ?? '' );
+        $success = ! empty( $result['success'] );
+        self::log_entry( $order_id, $success, $success ? '' : ( $result['error'] ?? '' ), $attempt );
+
+        if ( ! $success ) {
+            self::maybe_schedule_retry( $order, $attempt, $result );
+        }
+    }
+
+    /**
+     * Number of retries after a failed send (0 disables retries).
+     */
+    public static function get_retry_count() {
+        return max( 0, (int) BWN_Admin::get_option( 'retry_count', 3 ) );
+    }
+
+    /**
+     * Minutes between retry attempts.
+     */
+    public static function get_retry_delay_minutes() {
+        return max( 1, (int) BWN_Admin::get_option( 'retry_delay', 1 ) );
+    }
+
+    /**
+     * Schedule the next retry if the failure is retryable and retries remain.
+     *
+     * @param WC_Order $order
+     * @param int      $attempt Retry number of the attempt that just failed (0 = initial send).
+     * @param array    $result  Result returned by send_to_bale()/send_photo().
+     */
+    private static function maybe_schedule_retry( WC_Order $order, $attempt, $result ) {
+        $max_retries = self::get_retry_count();
+        if ( $max_retries <= 0 || $attempt >= $max_retries ) {
+            return;
+        }
+
+        // Configuration errors, bad token, invalid chat, etc. won't fix themselves.
+        if ( isset( $result['retryable'] ) && ! $result['retryable'] ) {
+            return;
+        }
+
+        $next_attempt = (int) $attempt + 1;
+        $timestamp    = time() + ( self::get_retry_delay_minutes() * 60 );
+        $args         = array( $order->get_id(), $next_attempt );
+
+        // Prefer WooCommerce's Action Scheduler (bundled with WC) when it is
+        // available; fall back to WP-Cron on installs where it isn't loaded.
+        if ( function_exists( 'as_schedule_single_action' ) ) {
+            as_schedule_single_action( $timestamp, 'bwn_retry_notification', $args, 'bwn-notifier' );
+        } else {
+            wp_schedule_single_event( $timestamp, 'bwn_retry_notification', $args );
+        }
     }
 
     /**
@@ -72,7 +151,7 @@ class BWN_Notifier {
         $chat_id = BWN_Admin::get_option( 'chat_id' );
 
         if ( empty( $token ) || empty( $chat_id ) ) {
-            return array( 'success' => false, 'error' => 'توکن یا Chat ID تنظیم نشده است.' );
+            return array( 'success' => false, 'error' => 'توکن یا Chat ID تنظیم نشده است.', 'retryable' => false );
         }
 
         $response = wp_remote_post(
@@ -90,7 +169,7 @@ class BWN_Notifier {
         );
 
         if ( is_wp_error( $response ) ) {
-            return array( 'success' => false, 'error' => $response->get_error_message() );
+            return array( 'success' => false, 'error' => $response->get_error_message(), 'retryable' => true );
         }
 
         $code = wp_remote_retrieve_response_code( $response );
@@ -100,7 +179,21 @@ class BWN_Notifier {
             return array( 'success' => true );
         }
 
-        return array( 'success' => false, 'error' => $json['description'] ?? "HTTP {$code}" );
+        return array(
+            'success'   => false,
+            'error'     => $json['description'] ?? "HTTP {$code}",
+            'retryable' => self::is_retryable_http_code( $code ),
+        );
+    }
+
+    /**
+     * Whether an HTTP status from the Bale API is worth retrying: rate limits,
+     * timeouts and server errors are transient; other 4xx errors (bad token,
+     * bad chat, malformed request, ...) are not.
+     */
+    private static function is_retryable_http_code( $code ) {
+        $code = (int) $code;
+        return in_array( $code, array( 0, 408, 425, 429 ), true ) || $code >= 500;
     }
 
     /**
@@ -115,7 +208,7 @@ class BWN_Notifier {
         $chat_id = BWN_Admin::get_option( 'chat_id' );
 
         if ( empty( $token ) || empty( $chat_id ) ) {
-            return array( 'success' => false, 'error' => 'توکن یا Chat ID تنظیم نشده است.' );
+            return array( 'success' => false, 'error' => 'توکن یا Chat ID تنظیم نشده است.', 'retryable' => false );
         }
 
         // Bale's documented caption limit is 4096 characters, same as sendMessage's text limit.
@@ -138,7 +231,7 @@ class BWN_Notifier {
         );
 
         if ( is_wp_error( $response ) ) {
-            return array( 'success' => false, 'error' => $response->get_error_message() );
+            return array( 'success' => false, 'error' => $response->get_error_message(), 'retryable' => true );
         }
 
         $code = wp_remote_retrieve_response_code( $response );
@@ -148,7 +241,11 @@ class BWN_Notifier {
             return array( 'success' => true );
         }
 
-        return array( 'success' => false, 'error' => $json['description'] ?? "HTTP {$code}" );
+        return array(
+            'success'   => false,
+            'error'     => $json['description'] ?? "HTTP {$code}",
+            'retryable' => self::is_retryable_http_code( $code ),
+        );
     }
 
     /**
@@ -168,8 +265,12 @@ class BWN_Notifier {
         }
 
         $placeholders = self::get_available_placeholders( $order );
-        $msg = $template;
-        
+
+        // Resolve {if ...} conditionals BEFORE placeholders are substituted, so
+        // conditions can inspect raw values (e.g. numeric order_total) and
+        // branch text may freely contain placeholders of its own.
+        $msg = self::process_conditionals( $template, $order, $placeholders );
+
         // Replace standard placeholders
         foreach ( $placeholders as $key => $data ) {
             $msg = str_replace( '{' . $key . '}', $data['val'], $msg );
@@ -187,8 +288,362 @@ class BWN_Notifier {
         
         // Clean up excessive newlines
         $msg = preg_replace( "/\n{3,}/", "\n\n", $msg );
-        
+
         return trim( $msg );
+    }
+
+    /**
+     * Resolve {if ...} conditionals in a template.
+     *
+     * Supported forms:
+     *   {if order_total > 5000000}متن درست{else}متن غلط{/if}
+     *   {if order_total > 5000000}متن درست{/if}
+     *   {if order_total > 5000000 ? "متن درست" : "متن غلط"}
+     *
+     * Conditions can combine comparisons with && and ||, e.g.
+     *   {if billing_state == "البرز" && order_total >= 1000000}...{/if}
+     * Nested block conditionals are resolved inside-out.
+     *
+     * @param string   $message      Template text.
+     * @param WC_Order $order        Order being rendered.
+     * @param array    $placeholders Placeholder definitions from get_available_placeholders().
+     * @return string
+     */
+    public static function process_conditionals( $message, $order, $placeholders = array() ) {
+        if ( ! is_string( $message ) || false === stripos( $message, '{if' ) ) {
+            return $message;
+        }
+
+        // Inline ternary form: {if <condition> ? "<true text>" : "<false text>"}
+        // A condition may reference variables as {order_total} or order_total.
+        $condition = '(?:\{[^{}]*\}|[^{}])+?';
+        $ternary_patterns = array(
+            '/\{if\s+(' . $condition . ')\s*\?\s*"([^"]*)"\s*:\s*"([^"]*)"\s*\}/is',
+            '/\{if\s+(' . $condition . ')\s*\?\s*\'([^\']*)\'\s*:\s*\'([^\']*)\'\s*\}/is',
+        );
+        foreach ( $ternary_patterns as $pattern ) {
+            do {
+                $count   = 0;
+                $updated = preg_replace_callback(
+                    $pattern,
+                    function ( $matches ) use ( $order, $placeholders ) {
+                        $condition = self::decode_condition( $matches[1] );
+                        return self::evaluate_condition( $condition, $order, $placeholders ) ? $matches[2] : $matches[3];
+                    },
+                    $message,
+                    -1,
+                    $count
+                );
+                if ( null === $updated ) {
+                    break;
+                }
+                $message = $updated;
+            } while ( $count > 0 );
+        }
+
+        // Block form: {if <condition>}<true>{else}<false>{/if}. The body must
+        // not contain another opening {if, so the innermost block always
+        // matches first and nested blocks resolve one layer per pass.
+        $block_pattern = '/\{if\s+(' . $condition . ')\}((?:(?!\{if\s).)*?)\{\/if\}/is';
+        for ( $i = 0; $i < 50; $i++ ) {
+            $count   = 0;
+            $updated = preg_replace_callback(
+                $block_pattern,
+                function ( $matches ) use ( $order, $placeholders ) {
+                    $condition  = self::decode_condition( $matches[1] );
+                    $parts      = preg_split( '/\{else\}/i', $matches[2], 2 );
+                    $true_part  = $parts[0];
+                    $false_part = $parts[1] ?? '';
+                    return self::evaluate_condition( $condition, $order, $placeholders ) ? $true_part : $false_part;
+                },
+                $message,
+                -1,
+                $count
+            );
+            if ( null === $updated || 0 === $count ) {
+                break;
+            }
+            $message = $updated;
+        }
+
+        return $message;
+    }
+
+    /**
+     * Condition text may have been HTML-entity-encoded by wp_kses_post on save
+     * (e.g. "&gt;" instead of ">").
+     */
+    private static function decode_condition( $condition ) {
+        return trim( html_entity_decode( (string) $condition, ENT_QUOTES, 'UTF-8' ) );
+    }
+
+    /**
+     * Evaluate a condition that may contain || (OR) and && (AND) groups.
+     * && binds tighter than ||; evaluation is left to right.
+     */
+    private static function evaluate_condition( $condition, $order, $placeholders ) {
+        if ( '' === $condition ) {
+            return false;
+        }
+
+        foreach ( self::split_condition( $condition, '||' ) as $or_group ) {
+            $or_group = trim( $or_group );
+            if ( '' === $or_group ) {
+                continue;
+            }
+
+            $and_ok = true;
+            foreach ( self::split_condition( $or_group, '&&' ) as $and_group ) {
+                if ( ! self::evaluate_comparison( trim( $and_group ), $order, $placeholders ) ) {
+                    $and_ok = false;
+                    break;
+                }
+            }
+            if ( $and_ok ) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Split a condition on a delimiter, ignoring delimiters inside quotes.
+     */
+    private static function split_condition( $condition, $delimiter ) {
+        $parts    = array();
+        $current  = '';
+        $quote    = '';
+        $length   = strlen( $condition );
+        $delimlen = strlen( $delimiter );
+
+        for ( $i = 0; $i < $length; $i++ ) {
+            $char = $condition[ $i ];
+            if ( '' !== $quote ) {
+                if ( '\\' === $char && $i + 1 < $length ) {
+                    $current .= $char . $condition[ $i + 1 ];
+                    $i++;
+                    continue;
+                }
+                if ( $char === $quote ) {
+                    $quote = '';
+                }
+                $current .= $char;
+                continue;
+            }
+            if ( '"' === $char || "'" === $char ) {
+                $quote   = $char;
+                $current .= $char;
+                continue;
+            }
+            if ( substr( $condition, $i, $delimlen ) === $delimiter ) {
+                $parts[] = $current;
+                $current = '';
+                $i      += $delimlen - 1;
+                continue;
+            }
+            $current .= $char;
+        }
+        $parts[] = $current;
+
+        return $parts;
+    }
+
+    /**
+     * Evaluate a single comparison (or a bare truthy variable).
+     */
+    private static function evaluate_comparison( $comparison, $order, $placeholders ) {
+        if ( '' === $comparison ) {
+            return false;
+        }
+
+        if ( ! preg_match( '/^(.+?)\s*(>=|<=|==|!=|=|>|<)\s*(.+)$/su', $comparison, $matches ) ) {
+            return self::is_truthy( self::resolve_operand( $comparison, $order, $placeholders, false ) );
+        }
+
+        $left  = self::resolve_operand( $matches[1], $order, $placeholders, false );
+        $op    = '=' === $matches[2] ? '==' : $matches[2];
+        $right = self::resolve_operand( $matches[3], $order, $placeholders );
+
+        // Compare numerically when at least one side is a real number
+        // (numeric variable or numeric literal) and the other side is numeric.
+        $left_is_num  = is_int( $left ) || is_float( $left );
+        $right_is_num = is_int( $right ) || is_float( $right );
+        $left_num     = self::coerce_number( $left );
+        $right_num    = self::coerce_number( $right );
+        $numeric      = null !== $left_num && null !== $right_num
+            && ( $left_is_num || $right_is_num );
+
+        if ( $numeric ) {
+            $a = $left_num;
+            $b = $right_num;
+        } else {
+            $a = trim( self::stringify( $left ) );
+            $b = trim( self::stringify( $right ) );
+        }
+
+        switch ( $op ) {
+            case '>':
+                return $numeric ? $a > $b : strcmp( $a, $b ) > 0;
+            case '>=':
+                return $numeric ? $a >= $b : strcmp( $a, $b ) >= 0;
+            case '<':
+                return $numeric ? $a < $b : strcmp( $a, $b ) < 0;
+            case '<=':
+                return $numeric ? $a <= $b : strcmp( $a, $b ) <= 0;
+            case '!=':
+                return $numeric ? $a != $b : $a !== $b;
+            case '==':
+            default:
+                return $numeric ? $a == $b : $a === $b;
+        }
+    }
+
+    /**
+     * Resolve one operand of a comparison: quoted string, variable
+     * (placeholder key, numeric order field or meta:key) or literal.
+     * Unquoted tokens that are not known variables are treated as strings
+     * when $allow_literal is true (right-hand side) and as an empty/unknown
+     * variable when false (left-hand side).
+     */
+    private static function resolve_operand( $token, $order, $placeholders, $allow_literal = true ) {
+        $token = trim( (string) $token );
+        $len   = strlen( $token );
+
+        if ( $len >= 2 ) {
+            $first = $token[0];
+            $last  = $token[ $len - 1 ];
+            if ( ( '"' === $first && '"' === $last ) || ( "'" === $first && "'" === $last ) ) {
+                $inner = substr( $token, 1, -1 );
+                return str_replace( array( '\\"', "\\'", '\\\\' ), array( '"', "'", '\\' ), $inner );
+            }
+        }
+
+        $name = $token;
+        if ( $len >= 2 && '{' === $name[0] && '}' === $name[ $len - 1 ] ) {
+            $name = substr( $name, 1, -1 );
+        }
+        $name = ltrim( $name, '$' );
+
+        if ( self::is_condition_variable( $name, $placeholders ) ) {
+            return self::get_condition_value( $name, $order, $placeholders );
+        }
+
+        $number = self::parse_numeric_literal( $token );
+        if ( null !== $number ) {
+            return $number;
+        }
+
+        return $allow_literal ? $token : '';
+    }
+
+    private static function is_condition_variable( $name, $placeholders ) {
+        if ( '' === $name ) {
+            return false;
+        }
+        if ( 0 === strpos( $name, 'meta:' ) ) {
+            return true;
+        }
+        if ( in_array( $name, array( 'order_total', 'order_subtotal', 'order_shipping' ), true ) ) {
+            return true;
+        }
+        return is_array( $placeholders ) && isset( $placeholders[ $name ] );
+    }
+
+    /**
+     * Value of a variable inside a condition. Monetary order fields are
+     * returned as raw numbers (no thousand separators) so comparisons are
+     * numeric; everything else uses the same value as its placeholder.
+     */
+    private static function get_condition_value( $name, $order, $placeholders ) {
+        if ( 0 === strpos( $name, 'meta:' ) ) {
+            if ( ! $order ) {
+                return '';
+            }
+            $meta_key = substr( $name, strlen( 'meta:' ) );
+            $value    = $order->get_meta( $meta_key );
+            if ( is_array( $value ) || is_object( $value ) ) {
+                return wp_json_encode( $value );
+            }
+            return is_scalar( $value ) ? (string) $value : '';
+        }
+
+        if ( $order ) {
+            switch ( $name ) {
+                case 'order_total':
+                    return (float) $order->get_total();
+                case 'order_subtotal':
+                    return (float) $order->get_subtotal();
+                case 'order_shipping':
+                    return (float) $order->get_shipping_total();
+            }
+        }
+
+        if ( is_array( $placeholders ) && isset( $placeholders[ $name ]['val'] ) ) {
+            return (string) $placeholders[ $name ]['val'];
+        }
+
+        return '';
+    }
+
+    /**
+     * Parse a numeric literal, tolerating thousands separators and Persian /
+     * Arabic digits. Returns null when the token is not a number.
+     */
+    private static function parse_numeric_literal( $value ) {
+        if ( ! is_string( $value ) ) {
+            return is_int( $value ) || is_float( $value ) ? (float) $value : null;
+        }
+
+        $value = trim( $value );
+        if ( '' === $value ) {
+            return null;
+        }
+
+        $value = strtr( $value, array(
+            '۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4',
+            '۵' => '5', '۶' => '6', '۷' => '7', '۸' => '8', '۹' => '9',
+            '٠' => '0', '١' => '1', '٢' => '2', '٣' => '3', '٤' => '4',
+            '٥' => '5', '٦' => '6', '٧' => '7', '٨' => '8', '٩' => '9',
+            '٫' => '.', ',' => '', '٬' => '', ' ' => '', ' ' => '',
+        ) );
+
+        if ( ! preg_match( '/^[+-]?(\d+(\.\d+)?|\.\d+)$/', $value ) ) {
+            return null;
+        }
+
+        return (float) $value;
+    }
+
+    /**
+     * Convert a numeric value or numeric string to float; null otherwise.
+     */
+    private static function coerce_number( $value ) {
+        if ( is_int( $value ) || is_float( $value ) ) {
+            return (float) $value;
+        }
+        return self::parse_numeric_literal( $value );
+    }
+
+    private static function stringify( $value ) {
+        if ( is_bool( $value ) ) {
+            return $value ? 'true' : 'false';
+        }
+        if ( is_array( $value ) || is_object( $value ) ) {
+            return wp_json_encode( $value );
+        }
+        return (string) $value;
+    }
+
+    private static function is_truthy( $value ) {
+        if ( is_bool( $value ) ) {
+            return $value;
+        }
+        if ( is_int( $value ) || is_float( $value ) ) {
+            return 0.0 != $value;
+        }
+        $value = strtolower( trim( self::stringify( $value ) ) );
+        return ! in_array( $value, array( '', '0', 'false', 'no', 'خیر' ), true );
     }
 
     /**
@@ -484,7 +939,7 @@ class BWN_Notifier {
     /**
      * Store execution log inside database.
      */
-    public static function log_entry( $order_id, $success, $error = '' ) {
+    public static function log_entry( $order_id, $success, $error = '', $attempt = 0 ) {
         $log   = self::get_log();
         $log[] = array(
             // Not wp_date() — filterable, same reasoning as
@@ -495,6 +950,7 @@ class BWN_Notifier {
             'order_id' => $order_id,
             'success'  => $success,
             'error'    => $error,
+            'attempt'  => (int) $attempt,
         );
         if ( count( $log ) > 20 ) {
             $log = array_slice( $log, -20 );

@@ -6,7 +6,7 @@
 
 Automatically send WooCommerce order details to a [Bale](https://bale.ai) group the moment an order moves to **Processing** — with a fully customizable message template.
 
-![version](https://img.shields.io/badge/version-1.4.2-blue)
+![version](https://img.shields.io/badge/version-1.5.0-blue)
 ![WordPress](https://img.shields.io/badge/WordPress-5.8%2B-21759b)
 ![PHP](https://img.shields.io/badge/PHP-7.4%2B-777bb4)
 ![WooCommerce](https://img.shields.io/badge/WooCommerce-required-96588a)
@@ -17,6 +17,8 @@ Automatically send WooCommerce order details to a [Bale](https://bale.ai) group 
 
 - **Instant order alerts** — a message is posted to your Bale group whenever an order enters the `processing` status.
 - **Custom message templates** — build the message with `{placeholders}`; click any variable in the settings page to copy it.
+- **Conditional messages** — show parts of the message only when a condition holds, e.g. an "wholesale order" note when `order_total` is above a threshold (see [Conditional messages](#conditional-messages)).
+- **Automatic retries** — if a send fails (network error, server error, rate limit), the plugin retries it up to a configurable number of times, with a configurable delay in minutes (0 retries disables it). Non-recoverable errors (invalid token/chat ID, bad request) are not retried.
 - **Two templates** — one for normal storefront orders and one for orders an admin records manually via a "payment link" tool (selected automatically per order).
 - **Receipt photo support** — for manual orders with an attached receipt image, the photo is sent with the message as its caption. If Bale rejects the photo, the plugin falls back to a plain text message so you never lose the notification.
 - **Variable products** — the selected variation (e.g. color, size) is printed on its own line under the product name.
@@ -97,9 +99,32 @@ Total: {order_total} {currency_symbol}
 
 If a template field is left empty, the built-in default template is used.
 
+## Conditional messages
+
+Wrap any part of a template in an `{if ...}` conditional to include it only when a condition is true. Two forms are supported and can be mixed in the same template:
+
+```
+{if order_total > 5000000}🎉 Wholesale order{else}Regular order{/if}
+```
+```
+{if order_total > 5000000 ? "🎉 Wholesale order" : "Regular order"}
+```
+
+- Operators: `>`, `>=`, `<`, `<=`, `==`, `!=`
+- Combine conditions with `&&` (AND) and `||` (OR)
+- Quote string values: `{if payment_method == "cod"}...{/if}`
+- Amount variables are compared as raw numbers (no thousand separators): `order_total`, `order_subtotal`, `order_shipping`
+- Any other placeholder can be used by name (`billing_city`, `payment_method`, `customer_note`, …) plus order meta as `meta:your_key`
+- Without an operator, the condition checks whether the value exists: `{if customer_note}...{/if}`
+- Block conditionals can be nested; placeholders work inside branch text, e.g. `{if order_total > 5000000}مبلغ: {order_total} {currency_symbol}{/if}`
+
+## Retries
+
+In the settings page, set **تعداد تلاش مجدد** (number of retries, default 3; 0 disables) and **فاصله بین تلاش‌ها** (delay in minutes, default 1). The first send happens immediately; each failure schedules the next attempt through WooCommerce's Action Scheduler (or WP-Cron when Action Scheduler is not loaded). Transient failures (network errors, HTTP 5xx, 408/425/429) are retried; configuration and other 4xx errors are not. Every attempt is recorded in the delivery log with its attempt number.
+
 ## How it works
 
-The plugin hooks into `woocommerce_order_status_processing`, builds the message from the matching template, and posts it to the Bale Bot API (`https://tapi.bale.ai/bot<token>/sendMessage`, or `sendPhoto` when a receipt image applies). The result of each attempt is stored in the `bwn_log` option (last 20 entries).
+The plugin hooks into `woocommerce_order_status_processing`, builds the message from the matching template, and posts it to the Bale Bot API (`https://tapi.bale.ai/bot<token>/sendMessage`, or `sendPhoto` when a receipt image applies). Failed sends are retried through the `bwn_retry_notification` scheduled action. The result of each attempt is stored in the `bwn_log` option (last 20 entries).
 
 ## Customization notes
 
@@ -139,6 +164,8 @@ Specify a license before publishing (WordPress plugins are conventionally GPL-2.
 **بله نوتیفایر ووکامرس** هر زمان وضعیت سفارش به «در حال انجام» (Processing) تغییر کند، جزئیات سفارش را به‌صورت خودکار در گروه بله شما ارسال می‌کند.
 
 - قالب پیام کاملاً قابل سفارشی‌سازی با متغیرها (با کلیک روی هر متغیر کپی می‌شود)
+- **شرط‌گذاری در پیام**: با `{if order_total > 5000000}متن{else}متن دیگر{/if}` یا `{if order_total > 5000000 ? "متن" : "متن دیگر"}` می‌توانید بخشی از پیام را فقط در شرایط خاص (مثلاً مبلغ بالای یک عدد) نمایش دهید. عملگرهای `>`, `<`, `>=`, `<=`, `==`, `!=` و ترکیب `&&` / `||` پشتیبانی می‌شوند.
+- **ریترای خودکار**: تعداد تلاش مجدد (پیش‌فرض ۳) و فاصله بین تلاش‌ها (دقیقه) از تنظیمات قابل تغییر است؛ خطاهای موقت شبکه/سرور دوباره ارسال می‌شوند.
 - قالب جداگانه برای سفارش‌های ثبت‌شده توسط ادمین (لینک پرداخت) و ارسال تصویر رسید
 - نمایش ویژگی‌های انتخاب‌شده محصولات متغیر در خط جدا
 - تاریخ شمسی، اتریبیوشن سفارش و متای سفارشی (`{meta:کلید}`)
